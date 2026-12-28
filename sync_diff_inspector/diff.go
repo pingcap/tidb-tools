@@ -655,6 +655,19 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 
 	tableInfo := df.workSource.GetTables()[rangeInfo.GetTableIndex()].Info
 	orderKeyCols := dbutil.SelectUniqueOrderKey(tableInfo)
+	appendSQL := func(op source.DMLType) error {
+		if !df.exportFixSQL {
+			return nil
+		}
+		sql := df.downstream.GenerateFixSQL(op, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex())
+		if sql == "" {
+			// consume sends the chunk to the writer even on comparison errors.
+			dml.sqls = nil
+			return errors.New("cannot generate repair SQL: invalid numeric value")
+		}
+		dml.sqls = append(dml.sqls, sql)
+		return nil
+	}
 	for {
 		if lastUpstreamData == nil {
 			lastUpstreamData, err = upstreamRowsIterator.Next()
@@ -674,13 +687,8 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 			// don't have source data, so all the targetRows's data is redundant, should be deleted
 			for lastDownstreamData != nil {
 				rowsDelete++
-				if df.exportFixSQL {
-					sql := df.downstream.GenerateFixSQL(
-						source.Delete, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex(),
-					)
-					log.Debug("[delete]", zap.String("sql", sql))
-
-					dml.sqls = append(dml.sqls, sql)
+				if err := appendSQL(source.Delete); err != nil {
+					return false, err
 				}
 				equal = false
 				lastDownstreamData, err = downstreamRowsIterator.Next()
@@ -695,11 +703,8 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 			// target lack some data, should insert the last source datas
 			for lastUpstreamData != nil {
 				rowsAdd++
-				if df.exportFixSQL {
-					sql := df.downstream.GenerateFixSQL(source.Insert, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex())
-					log.Debug("[insert]", zap.String("sql", sql))
-
-					dml.sqls = append(dml.sqls, sql)
+				if err := appendSQL(source.Insert); err != nil {
+					return false, err
 				}
 				equal = false
 
@@ -722,44 +727,32 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 		}
 
 		equal = false
-		sql := ""
 
 		switch cmp {
 		case 1:
 			// delete
 			rowsDelete++
-			if df.exportFixSQL {
-				sql = df.downstream.GenerateFixSQL(
-					source.Delete, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex(),
-				)
-				log.Debug("[delete]", zap.String("sql", sql))
+			if err := appendSQL(source.Delete); err != nil {
+				return false, err
 			}
 			lastDownstreamData = nil
 		case -1:
 			// insert
 			rowsAdd++
-			if df.exportFixSQL {
-				sql = df.downstream.GenerateFixSQL(
-					source.Insert, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex(),
-				)
-				log.Debug("[insert]", zap.String("sql", sql))
+			if err := appendSQL(source.Insert); err != nil {
+				return false, err
 			}
 			lastUpstreamData = nil
 		case 0:
 			// update
 			rowsAdd++
 			rowsDelete++
-			if df.exportFixSQL {
-				sql = df.downstream.GenerateFixSQL(
-					source.Replace, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex(),
-				)
-				log.Debug("[update]", zap.String("sql", sql))
+			if err := appendSQL(source.Replace); err != nil {
+				return false, err
 			}
 			lastUpstreamData = nil
 			lastDownstreamData = nil
 		}
-
-		dml.sqls = append(dml.sqls, sql)
 	}
 	dml.rowAdd = rowsAdd
 	dml.rowDelete = rowsDelete

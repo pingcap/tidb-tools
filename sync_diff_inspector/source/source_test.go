@@ -253,7 +253,7 @@ func TestTiDBSource(t *testing.T) {
 			"╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╋╍╍╍╍╍╋╍╍╍╍╍╋╍╍╍╍╍╋╍╍╍╍╍╍╍╋╍╍╍╍╍╍╍╍\n"+
 			"  source data  ╏ 1   ╏ 'a' ╏ 1.2 ╏ x'aa' ╏ x'aa'  \n"+
 			"╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╋╍╍╍╍╍╋╍╍╍╍╍╋╍╍╍╍╍╋╍╍╍╍╍╍╍╋╍╍╍╍╍╍╍╍\n"+
-			"  target data  ╏ 2   ╏ 'b' ╏ 3.4 ╏ x'aa' ╏ x'aa'  \n"+
+			"  target data  ╏ 2   ╏ 'b' ╏ 3.4 ╏ x'bb' ╏ x'bb'  \n"+
 			"╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╋╍╍╍╍╍╋╍╍╍╍╍╋╍╍╍╍╍╋╍╍╍╍╍╍╍╋╍╍╍╍╍╍╍╍\n"+
 			"*/\n"+
 			"REPLACE INTO `source_test`.`test1`(`a`,`b`,`c`,`d`,`e`) VALUES (1,'a',1.2,x'aa',x'aa');")

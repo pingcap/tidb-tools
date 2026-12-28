@@ -91,7 +91,7 @@ type Source interface {
 	// GetRowsIterator gets the row data iterator from given range.
 	GetRowsIterator(context.Context, *splitter.RangeInfo) (RowDataIterator, error)
 
-	// GenerateFixSQL generates the fix sql with given type.
+	// GenerateFixSQL returns an empty string if a numeric value is invalid.
 	GenerateFixSQL(DMLType, map[string]*dbutil.ColumnData, map[string]*dbutil.ColumnData, int) string
 
 	// GetTables represents the tableDiffs.
