@@ -20,10 +20,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pingcap/tidb-tools/pkg/dbutil"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/checkpoints"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/chunk"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/source"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/source/common"
+	"github.com/pingcap/tidb-tools/sync_diff_inspector/splitter"
+	"github.com/pingcap/tidb-tools/sync_diff_inspector/utils"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 
@@ -127,12 +130,79 @@ func TestSQLCommentKeepsMetadataInert(t *testing.T) {
 	require.True(t, strings.HasPrefix(sql, "-- table:"))
 }
 
-type sqlFileTestSource struct {
+type diffTestSource struct {
 	source.Source
 	tables []*common.TableDiff
+	ids    []string
 }
 
-func (s *sqlFileTestSource) GetTables() []*common.TableDiff { return s.tables }
+func (s *diffTestSource) GetTables() []*common.TableDiff { return s.tables }
+
+func (s *diffTestSource) GetRowsIterator(context.Context, *splitter.RangeInfo) (source.RowDataIterator, error) {
+	rows := idIterator(s.ids)
+	return &rows, nil
+}
+
+func (s *diffTestSource) GenerateFixSQL(
+	_ source.DMLType, upstream, _ map[string]*dbutil.ColumnData, tableIndex int,
+) string {
+	table := s.tables[tableIndex]
+	return utils.GenerateReplaceDML(upstream, table.Info, table.Schema)
+}
+
+type idIterator []string
+
+func (rows *idIterator) Next() (map[string]*dbutil.ColumnData, error) {
+	if len(*rows) == 0 {
+		return nil, nil
+	}
+	id := (*rows)[0]
+	*rows = (*rows)[1:]
+	return map[string]*dbutil.ColumnData{"id": {Data: []byte(id)}}, nil
+}
+
+func (*idIterator) Close() {}
+
+func TestCompareRowsFixSQL(t *testing.T) {
+	info, err := dbutil.GetTableInfoBySQL("CREATE TABLE t (id INT PRIMARY KEY)", parser.New())
+	require.NoError(t, err)
+	tables := []*common.TableDiff{
+		{
+			Schema: "test",
+			Table:  "t",
+			Info:   info,
+		},
+	}
+	downstream := &diffTestSource{tables: tables}
+	df := &Diff{
+		upstream: &diffTestSource{
+			tables: tables,
+			ids:    []string{"1", "invalid"},
+		},
+		downstream:   downstream,
+		workSource:   downstream,
+		exportFixSQL: true,
+	}
+	r := &splitter.RangeInfo{
+		ChunkRange: &chunk.Range{Index: &chunk.ChunkID{ChunkIndex: 3}},
+	}
+
+	dml := new(ChunkDML)
+	equal, err := df.compareRows(context.Background(), r, dml)
+	require.False(t, equal)
+	require.ErrorContains(t, err, "invalid numeric value")
+	require.ErrorContains(t, err, dbutil.TableName("test", "t"))
+	require.ErrorContains(t, err, r.ChunkRange.Index.ToString())
+	require.Empty(t, dml.sqls)
+
+	df.exportFixSQL = false
+	dml = new(ChunkDML)
+	equal, err = df.compareRows(context.Background(), r, dml)
+	require.NoError(t, err)
+	require.False(t, equal)
+	require.Empty(t, dml.sqls)
+	require.Equal(t, 2, dml.rowAdd)
+}
 
 func TestWriteSQLsEscapesPathSeparators(t *testing.T) {
 	fixDir := filepath.Join(t.TempDir(), "fix-sql")
@@ -141,7 +211,7 @@ func TestWriteSQLsEscapesPathSeparators(t *testing.T) {
 	cp.Init()
 	df := &Diff{
 		FixSQLDir: fixDir,
-		downstream: &sqlFileTestSource{tables: []*common.TableDiff{
+		downstream: &diffTestSource{tables: []*common.TableDiff{
 			{Schema: "../%2Fschema", Table: `..\table`},
 		}},
 		sqlCh: make(chan *ChunkDML, 1),

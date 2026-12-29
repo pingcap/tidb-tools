@@ -653,19 +653,28 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 	var lastUpstreamData, lastDownstreamData map[string]*dbutil.ColumnData
 	equal := true
 
-	tableInfo := df.workSource.GetTables()[rangeInfo.GetTableIndex()].Info
+	tableDiff := df.workSource.GetTables()[rangeInfo.GetTableIndex()]
+	tableInfo := tableDiff.Info
 	orderKeyCols := dbutil.SelectUniqueOrderKey(tableInfo)
+	var sqls []string
 	appendSQL := func(op source.DMLType) error {
 		if !df.exportFixSQL {
 			return nil
 		}
 		sql := df.downstream.GenerateFixSQL(op, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex())
 		if sql == "" {
-			// consume sends the chunk to the writer even on comparison errors.
-			dml.sqls = nil
-			return errors.New("cannot generate repair SQL: invalid numeric value")
+			return errors.Errorf("cannot generate repair SQL for table %s, chunk %s: invalid numeric value",
+				dbutil.TableName(tableDiff.Schema, tableDiff.Table), rangeInfo.ChunkRange.Index.ToString())
 		}
-		dml.sqls = append(dml.sqls, sql)
+		switch op {
+		case source.Delete:
+			log.Debug("[delete]", zap.String("sql", sql))
+		case source.Insert:
+			log.Debug("[insert]", zap.String("sql", sql))
+		case source.Replace:
+			log.Debug("[update]", zap.String("sql", sql))
+		}
+		sqls = append(sqls, sql)
 		return nil
 	}
 	for {
@@ -754,6 +763,7 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 			lastDownstreamData = nil
 		}
 	}
+	dml.sqls = sqls
 	dml.rowAdd = rowsAdd
 	dml.rowDelete = rowsDelete
 
@@ -762,7 +772,7 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 		zap.Int("rowsAdd", rowsAdd),
 		zap.Int("rowsDelete", rowsDelete),
 		zap.Any("chunk id", rangeInfo.ChunkRange.Index),
-		zap.String("table", df.workSource.GetTables()[rangeInfo.GetTableIndex()].Table))
+		zap.String("table", tableDiff.Table))
 	return equal, nil
 }
 

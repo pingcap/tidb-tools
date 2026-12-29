@@ -49,7 +49,11 @@ func TestFixSQLAnnotationCannotEndComment(t *testing.T) {
 }
 
 func TestRepairNumericValues(t *testing.T) {
-	for _, tc := range []struct{ typ, valid, invalid string }{
+	for _, tc := range []struct {
+		typ     string
+		valid   string
+		invalid string
+	}{
 		{"BIGINT UNSIGNED", "18446744073709551615", "1.2"},
 		{"YEAR", "2024", "2024x"},
 		{"DECIMAL(40,10)", "-123456789012345678901234567890.1234567890", "1.2.3"},
