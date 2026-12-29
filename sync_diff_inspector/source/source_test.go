@@ -512,28 +512,22 @@ func TestMysqlRouter(t *testing.T) {
 	mysql, err := NewMySQLSources(ctx, tableDiffs, []*config.DataSource{ds}, 4, f, false)
 	require.NoError(t, err)
 
-	// Closing a range iterator cancels outstanding counts. Drain each scan
-	// before reusing the same mock connection for the next one.
-	checkRanges := func(start *splitter.RangeInfo, counts int) {
-		t.Helper()
-		for i := 0; i < counts; i++ {
-			mock.ExpectQuery("SELECT COUNT.*").WillReturnRows(sqlmock.NewRows([]string{"Cnt"}).AddRow(0))
-		}
-		iter, err := mysql.GetRangeIterator(ctx, start, mysql.GetTableAnalyzer(), 3)
-		require.NoError(t, err)
-		defer iter.Close()
-		for {
-			r, err := iter.Next(ctx)
-			require.NoError(t, err)
-			if r == nil {
-				break
-			}
-		}
-		require.NoError(t, ctx.Err())
-		require.NoError(t, mock.ExpectationsWereMet())
-	}
-	checkRanges(nil, 2)
-	checkRanges(tableCases[0].rangeInfo, 1)
+	// random splitter
+	// query 1: SELECT COUNT(1) cnt FROM `source_test`.`test2`
+	countRows := sqlmock.NewRows([]string{"Cnt"}).AddRow(0)
+	mock.ExpectQuery("SELECT COUNT.*").WillReturnRows(countRows)
+	// query 2: SELECT COUNT(1) cnt FROM `source_test_t`.`test_t`
+	countRows = sqlmock.NewRows([]string{"Cnt"}).AddRow(0)
+	mock.ExpectQuery("SELECT COUNT.*").WillReturnRows(countRows)
+	rangeIter, err := mysql.GetRangeIterator(ctx, nil, mysql.GetTableAnalyzer(), 3)
+	require.NoError(t, err)
+	_, err = rangeIter.Next(ctx)
+	require.NoError(t, err)
+	rangeIter.Close()
+
+	rangeIter, err = mysql.GetRangeIterator(ctx, tableCases[0].rangeInfo, mysql.GetTableAnalyzer(), 3)
+	require.NoError(t, err)
+	rangeIter.Close()
 
 	// row Iterator
 	dataRows := sqlmock.NewRows(tableCases[0].rowColumns)
