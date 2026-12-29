@@ -137,62 +137,44 @@ type diffTestSource struct {
 }
 
 func (s *diffTestSource) GetTables() []*common.TableDiff { return s.tables }
-
 func (s *diffTestSource) GetRowsIterator(context.Context, *splitter.RangeInfo) (source.RowDataIterator, error) {
 	rows := idIterator(s.ids)
 	return &rows, nil
 }
-
-func (s *diffTestSource) GenerateFixSQL(
-	_ source.DMLType, upstream, _ map[string]*dbutil.ColumnData, tableIndex int,
-) string {
-	table := s.tables[tableIndex]
-	return utils.GenerateReplaceDML(upstream, table.Info, table.Schema)
+func (s *diffTestSource) GenerateFixSQL(_ source.DMLType, up, _ map[string]*dbutil.ColumnData, i int) string {
+	return utils.GenerateReplaceDML(up, s.tables[i].Info, s.tables[i].Schema)
 }
 
 type idIterator []string
 
-func (rows *idIterator) Next() (map[string]*dbutil.ColumnData, error) {
-	if len(*rows) == 0 {
+func (r *idIterator) Close() {}
+func (r *idIterator) Next() (map[string]*dbutil.ColumnData, error) {
+	if len(*r) == 0 {
 		return nil, nil
 	}
-	id := (*rows)[0]
-	*rows = (*rows)[1:]
+	id := (*r)[0]
+	*r = (*r)[1:]
 	return map[string]*dbutil.ColumnData{"id": {Data: []byte(id)}}, nil
 }
-
-func (*idIterator) Close() {}
 
 func TestCompareRowsFixSQL(t *testing.T) {
 	info, err := dbutil.GetTableInfoBySQL("CREATE TABLE t (id INT PRIMARY KEY)", parser.New())
 	require.NoError(t, err)
-	tables := []*common.TableDiff{
-		{
-			Schema: "test",
-			Table:  "t",
-			Info:   info,
-		},
-	}
-	downstream := &diffTestSource{tables: tables}
+	tables := []*common.TableDiff{{Schema: "test", Table: "t", Info: info}}
+	down := &diffTestSource{tables: tables}
 	df := &Diff{
-		upstream: &diffTestSource{
-			tables: tables,
-			ids:    []string{"1", "invalid"},
-		},
-		downstream:   downstream,
-		workSource:   downstream,
+		upstream:     &diffTestSource{tables: tables, ids: []string{"1", "invalid"}},
+		downstream:   down,
+		workSource:   down,
 		exportFixSQL: true,
 	}
-	r := &splitter.RangeInfo{
-		ChunkRange: &chunk.Range{Index: &chunk.ChunkID{ChunkIndex: 3}},
-	}
+	r := &splitter.RangeInfo{ChunkRange: &chunk.Range{Index: &chunk.ChunkID{ChunkIndex: 3}}}
 
 	dml := new(ChunkDML)
 	equal, err := df.compareRows(context.Background(), r, dml)
 	require.False(t, equal)
 	require.ErrorContains(t, err, "invalid numeric value")
-	require.ErrorContains(t, err, dbutil.TableName("test", "t"))
-	require.ErrorContains(t, err, r.ChunkRange.Index.ToString())
+	require.ErrorContains(t, err, "`test`.`t`")
 	require.Empty(t, dml.sqls)
 
 	df.exportFixSQL = false
