@@ -112,13 +112,7 @@ func TestNoSecretLeak(t *testing.T) {
 }
 
 func TestConfigStringOmitsInlineTLS(t *testing.T) {
-	ds := &DataSource{
-		Security: &Security{
-			CABytes:   "inline-ca",
-			CertBytes: "inline-cert",
-			KeyBytes:  "inline-key",
-		},
-	}
+	ds := &DataSource{Security: &Security{CABytes: "inline-ca", CertBytes: "inline-cert", KeyBytes: "inline-key"}}
 	cfg := NewConfig()
 	cfg.DataSources = map[string]*DataSource{"source": ds}
 	cfg.Task.SourceInstances = []*DataSource{ds}
