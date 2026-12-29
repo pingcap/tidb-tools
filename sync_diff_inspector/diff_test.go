@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/tidb-tools/pkg/dbutil"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/checkpoints"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/chunk"
+	"github.com/pingcap/tidb-tools/sync_diff_inspector/report"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/source"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/source/common"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/splitter"
@@ -137,6 +138,9 @@ type diffTestSource struct {
 }
 
 func (s *diffTestSource) GetTables() []*common.TableDiff { return s.tables }
+func (s *diffTestSource) GetCountAndMd5(context.Context, *splitter.RangeInfo) *source.ChecksumInfo {
+	return &source.ChecksumInfo{Count: int64(len(s.ids))}
+}
 func (s *diffTestSource) GetRowsIterator(context.Context, *splitter.RangeInfo) (source.RowDataIterator, error) {
 	rows := idIterator(s.ids)
 	return &rows, nil
@@ -184,6 +188,67 @@ func TestCompareRowsFixSQL(t *testing.T) {
 	require.False(t, equal)
 	require.Empty(t, dml.sqls)
 	require.Equal(t, 2, dml.rowAdd)
+}
+
+func TestResumeRetriesFailedRepair(t *testing.T) {
+	ctx := context.Background()
+	info, err := dbutil.GetTableInfoBySQL("CREATE TABLE t (id INT PRIMARY KEY)", parser.New())
+	require.NoError(t, err)
+	tables := []*common.TableDiff{{Schema: "test", Table: "t", Info: info}}
+	up, down := &diffTestSource{tables: tables}, &diffTestSource{tables: tables}
+	fixDir := t.TempDir()
+	path := filepath.Join(t.TempDir(), "checkpoint.json")
+	newDiff := func() *Diff {
+		df := &Diff{
+			upstream: up, downstream: down, workSource: down, exportFixSQL: true,
+			FixSQLDir: fixDir,
+			sqlCh:     make(chan *ChunkDML, 3), cp: new(checkpoints.Checkpoint), report: report.NewReport(nil),
+		}
+		df.report.Init(tables, nil, nil)
+		df.cp.Init()
+		return df
+	}
+	consume := func(df *Diff, i int) bool {
+		up.ids = []string{"1"}
+		down.ids = []string{"1"}
+		if i == 1 {
+			up.ids = []string{"1", "invalid"}
+			down.ids = nil
+		}
+		id := &chunk.ChunkID{ChunkIndex: i, ChunkCnt: 3}
+		return df.consume(ctx, &splitter.RangeInfo{ChunkRange: &chunk.Range{Index: id, Type: chunk.Random}})
+	}
+
+	df := newDiff()
+	require.True(t, consume(df, 0))
+	require.False(t, consume(df, 1))
+	require.True(t, consume(df, 2))
+	close(df.sqlCh)
+	df.sqlWg.Add(1)
+	df.writeSQLs(ctx)
+	files, err := filepath.Glob(filepath.Join(fixDir, "*.sql"))
+	require.NoError(t, err)
+	require.Empty(t, files)
+
+	node := df.cp.GetChunkSnapshot()
+	require.NotNil(t, node)
+	snapshot, err := df.report.GetSnapshot(node.GetID(), "test", "t")
+	require.NoError(t, err)
+	_, err = df.cp.SaveChunk(ctx, path, node, snapshot)
+	require.NoError(t, err)
+
+	resumed := newDiff()
+	node, snapshot, err = resumed.cp.LoadChunk(path)
+	require.NoError(t, err)
+	require.NotNil(t, node)
+	resumed.cp.InitCurrentSavedID(node)
+	resumed.report.LoadReport(snapshot)
+	resumed.startRange = splitter.FromNode(node)
+	last := resumed.startRange.ChunkRange.Index.ChunkIndex
+	require.Zero(t, last)
+	require.False(t, consume(resumed, last+1))
+	require.ErrorContains(t, resumed.report.TableResults["test"]["t"].MeetError, "invalid numeric value")
+	require.NotEqual(t, report.Pass, resumed.report.Result)
 }
 
 func TestWriteSQLsEscapesPathSeparators(t *testing.T) {

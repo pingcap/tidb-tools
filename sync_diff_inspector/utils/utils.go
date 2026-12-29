@@ -180,8 +180,8 @@ func escapeString(bs []byte) string {
 
 var (
 	integerLiteral = regexp.MustCompile(`^[+-]?[0-9]+$`)
-	decimalLiteral = regexp.MustCompile(`^[+-]?[0-9]+([.][0-9]+)?$`)
-	floatLiteral   = regexp.MustCompile(`^[+-]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$`)
+	decimalLiteral = regexp.MustCompile(`^[+-]?([0-9]+([.][0-9]+)?|[.][0-9]+)$`)
+	floatLiteral   = regexp.MustCompile(`^[+-]?([0-9]+([.][0-9]+)?|[.][0-9]+)([eE][+-]?[0-9]+)?$`)
 )
 
 // repairValue returns an empty string for invalid numeric text. Validate the
