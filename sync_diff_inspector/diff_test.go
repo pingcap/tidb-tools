@@ -16,6 +16,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -251,6 +252,63 @@ func TestResumePreservesFailedRepair(t *testing.T) {
 	require.ErrorContains(t, resumed.report.TableResults["test"]["t"].MeetError, "invalid numeric value")
 	var buf bytes.Buffer
 	require.NoError(t, resumed.report.Print(&buf))
+	require.Contains(t, buf.String(), "invalid numeric value")
+
+	// A parallel chunk error ahead of the contiguous checkpoint must not leak into the snapshot.
+	df2 := newDiff()
+	require.True(t, consume(df2, 0))
+	up.ids, down.ids = []string{"1", "invalid"}, nil
+	require.False(t, df2.consume(ctx, &splitter.RangeInfo{
+		ChunkRange: &chunk.Range{Index: &chunk.ChunkID{ChunkIndex: 2, ChunkCnt: 3}, Type: chunk.Random},
+	}))
+	close(df2.sqlCh)
+	df2.sqlWg.Add(1)
+	df2.writeSQLs(ctx)
+	node = df2.cp.GetChunkSnapshot()
+	require.NotNil(t, node)
+	require.Equal(t, 0, node.GetID().ChunkIndex)
+	snapshot, err = df2.report.GetSnapshot(node.GetID(), "test", "t")
+	require.NoError(t, err)
+	path2 := filepath.Join(t.TempDir(), "checkpoint2.json")
+	_, err = df2.cp.SaveChunk(ctx, path2, node, snapshot)
+	require.NoError(t, err)
+	resumed2 := newDiff()
+	_, snapshot, err = resumed2.cp.LoadChunk(path2)
+	require.NoError(t, err)
+	resumed2.report.LoadReport(snapshot)
+	require.Equal(t, report.Pass, resumed2.report.Result)
+	require.Nil(t, resumed2.report.TableResults["test"]["t"].MeetError)
+	require.True(t, resumed2.report.TableResults["test"]["t"].DataEqual)
+
+	// An error on an earlier completed table (alphabetically before targetID) must retain its cause.
+	multiTables := []*common.TableDiff{
+		{Schema: "atest", Table: "t1", Info: info},
+		{Schema: "test", Table: "t2", Info: info},
+	}
+	multiReport := report.NewReport(task)
+	multiReport.Init(multiTables, nil, nil)
+	multiReport.SetTableChunkError("atest", "t1", &chunk.ChunkID{TableIndex: 0, ChunkIndex: 0, ChunkCnt: 1},
+		errors.New("cannot generate repair SQL for table `atest`.`t1`: invalid numeric value"))
+	nodeB := &checkpoints.Node{
+		State:      checkpoints.SuccessState,
+		ChunkRange: &chunk.Range{Index: &chunk.ChunkID{TableIndex: 1, ChunkIndex: 0, ChunkCnt: 1}, Type: chunk.Random},
+	}
+	snapshot, err = multiReport.GetSnapshot(nodeB.GetID(), "test", "t2")
+	require.NoError(t, err)
+	path3 := filepath.Join(t.TempDir(), "checkpoint3.json")
+	cp3 := new(checkpoints.Checkpoint)
+	cp3.Init()
+	_, err = cp3.SaveChunk(ctx, path3, nodeB, snapshot)
+	require.NoError(t, err)
+	_, snapshot, err = cp3.LoadChunk(path3)
+	require.NoError(t, err)
+	resumedMulti := report.NewReport(task)
+	resumedMulti.Init(multiTables, nil, nil)
+	resumedMulti.LoadReport(snapshot)
+	require.Equal(t, report.Error, resumedMulti.Result)
+	buf.Reset()
+	require.NoError(t, resumedMulti.Print(&buf))
+	require.Contains(t, buf.String(), "`atest`.`t1`")
 	require.Contains(t, buf.String(), "invalid numeric value")
 }
 

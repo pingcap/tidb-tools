@@ -459,7 +459,7 @@ func (df *Diff) consume(ctx context.Context, rangeInfo *splitter.RangeInfo) bool
 	if err != nil {
 		// If an error occurs during the checksum phase, skip the data compare phase.
 		state = checkpoints.FailedState
-		df.report.SetTableMeetError(schema, table, err)
+		df.report.SetTableChunkError(schema, table, id, err)
 	} else if !isEqual {
 		state = checkpoints.FailedState
 		// if the chunk's checksum differ, try to do binary check
@@ -469,7 +469,7 @@ func (df *Diff) consume(ctx context.Context, rangeInfo *splitter.RangeInfo) bool
 			info, err = df.BinGenerate(ctx, df.workSource, rangeInfo, upCount)
 			if err != nil {
 				log.Error("fail to do binary search.", zap.Error(err))
-				df.report.SetTableMeetError(schema, table, err)
+				df.report.SetTableChunkError(schema, table, id, err)
 				// reuse rangeInfo to compare data
 				info = rangeInfo
 			} else {
@@ -478,7 +478,7 @@ func (df *Diff) consume(ctx context.Context, rangeInfo *splitter.RangeInfo) bool
 		}
 		isDataEqual, err := df.compareRows(ctx, info, dml)
 		if err != nil {
-			df.report.SetTableMeetError(schema, table, err)
+			df.report.SetTableChunkError(schema, table, id, err)
 		}
 		isEqual = isDataEqual
 	}
