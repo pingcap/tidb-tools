@@ -16,6 +16,7 @@ package report
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -68,6 +69,37 @@ type TableResult struct {
 	TableLack   int                     `json:"table-lack"`
 }
 
+func (t TableResult) MarshalJSON() ([]byte, error) {
+	type tableResultAlias TableResult
+	var meetError string
+	if t.MeetError != nil {
+		meetError = t.MeetError.Error()
+	}
+	return json.Marshal(struct {
+		tableResultAlias
+		MeetError string `json:"meet-error,omitempty"`
+	}{
+		tableResultAlias: tableResultAlias(t),
+		MeetError:        meetError,
+	})
+}
+
+func (t *TableResult) UnmarshalJSON(data []byte) error {
+	type tableResultAlias TableResult
+	var aux struct {
+		tableResultAlias
+		MeetError string `json:"meet-error,omitempty"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*t = TableResult(aux.tableResultAlias)
+	if aux.MeetError != "" {
+		t.MeetError = errors.New(aux.MeetError)
+	}
+	return nil
+}
+
 // ChunkResult save the necessarily information to provide summary information
 type ChunkResult struct {
 	RowsAdd    int `json:"rows-add"`    // `RowsAdd` is the number of rows needed to add
@@ -77,11 +109,11 @@ type ChunkResult struct {
 // Report saves the check results.
 type Report struct {
 	sync.RWMutex
-	Result       string                             `json:"-"`             // Result is pass or fail
-	PassNum      int32                              `json:"-"`             // The pass number of tables
-	FailedNum    int32                              `json:"-"`             // The failed number of tables
-	SkippedNum   int32                              `json:"-"`             // The skipped number of tables
-	TableResults map[string]map[string]*TableResult `json:"table-results"` // TableResult saved the map of  `schema` => `table` => `tableResult`
+	Result       string                             `json:"result,omitempty"` // Result is pass, fail, or error
+	PassNum      int32                              `json:"-"`                // The pass number of tables
+	FailedNum    int32                              `json:"-"`                // The failed number of tables
+	SkippedNum   int32                              `json:"-"`                // The skipped number of tables
+	TableResults map[string]map[string]*TableResult `json:"table-results"`    // TableResult saved the map of  `schema` => `table` => `tableResult`
 	StartTime    time.Time                          `json:"start-time"`
 	Duration     time.Duration                      `json:"time-duration"`
 	TotalSize    int64                              `json:"-"` // Total size of the checked tables
@@ -96,12 +128,20 @@ func (r *Report) LoadReport(reportInfo *Report) {
 	r.StartTime = time.Now()
 	r.Duration = reportInfo.Duration
 	r.TotalSize = reportInfo.TotalSize
+	if reportInfo.Result == Error {
+		r.Result = Error
+	} else if reportInfo.Result == Fail && r.Result != Error {
+		r.Result = Fail
+	}
 	for schema, tableMap := range reportInfo.TableResults {
 		if _, ok := r.TableResults[schema]; !ok {
 			r.TableResults[schema] = make(map[string]*TableResult)
 		}
 		for table, result := range tableMap {
 			r.TableResults[schema][table] = result
+			if result.MeetError != nil {
+				r.Result = Error
+			}
 		}
 	}
 }

@@ -437,13 +437,7 @@ func (df *Diff) consume(ctx context.Context, rangeInfo *splitter.RangeInfo) bool
 	dml := &ChunkDML{
 		node: rangeInfo.ToNode(),
 	}
-	// Leave a gap in the checkpoint so a resumed run retries errored chunks.
-	checkpointChunk := true
-	defer func() {
-		if checkpointChunk {
-			df.sqlCh <- dml
-		}
-	}()
+	defer func() { df.sqlCh <- dml }()
 	tableDiff := df.downstream.GetTables()[rangeInfo.GetTableIndex()]
 	schema, table := tableDiff.Schema, tableDiff.Table
 	id := rangeInfo.ChunkRange.Index
@@ -463,7 +457,7 @@ func (df *Diff) consume(ctx context.Context, rangeInfo *splitter.RangeInfo) bool
 
 	isEqual, upCount, downCount, err := df.compareChecksumAndGetCount(ctx, rangeInfo)
 	if err != nil {
-		checkpointChunk = false
+		// If an error occurs during the checksum phase, skip the data compare phase.
 		state = checkpoints.FailedState
 		df.report.SetTableMeetError(schema, table, err)
 	} else if !isEqual {
@@ -484,7 +478,6 @@ func (df *Diff) consume(ctx context.Context, rangeInfo *splitter.RangeInfo) bool
 		}
 		isDataEqual, err := df.compareRows(ctx, info, dml)
 		if err != nil {
-			checkpointChunk = false
 			df.report.SetTableMeetError(schema, table, err)
 		}
 		isEqual = isDataEqual

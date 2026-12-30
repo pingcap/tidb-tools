@@ -118,11 +118,15 @@ func TestReport(t *testing.T) {
 	new_report.LoadReport(report)
 
 	require.Equal(t, new_report.TotalSize, int64(579))
+	require.Equal(t, Error, new_report.Result)
 	result, ok := new_report.TableResults["test"]["tbl"]
 	require.True(t, ok)
 	require.Equal(t, result.MeetError.Error(), "eeee")
 	require.True(t, result.DataEqual)
 	require.True(t, result.StructEqual)
+
+	// Reset Result to test Fail summary formatting on the remaining tables below.
+	new_report.Result = Pass
 
 	require.Equal(t, new_report.getSortedTables(), [][]string{{"`atest`.`atbl`", "0", "0"}, {"`ctest`.`atbl`", "0", "0"}, {"`dtest`.`atbl`", "0", "0"}, {"`test`.`tbl`", "222", "222"}})
 	require.Equal(t, new_report.getDiffRows(), [][]string{})

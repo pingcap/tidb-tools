@@ -14,6 +14,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"github.com/pingcap/tidb-tools/pkg/dbutil"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/checkpoints"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/chunk"
+	"github.com/pingcap/tidb-tools/sync_diff_inspector/config"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/report"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/source"
 	"github.com/pingcap/tidb-tools/sync_diff_inspector/source/common"
@@ -190,7 +192,7 @@ func TestCompareRowsFixSQL(t *testing.T) {
 	require.Equal(t, 2, dml.rowAdd)
 }
 
-func TestResumeRetriesFailedRepair(t *testing.T) {
+func TestResumePreservesFailedRepair(t *testing.T) {
 	ctx := context.Background()
 	info, err := dbutil.GetTableInfoBySQL("CREATE TABLE t (id INT PRIMARY KEY)", parser.New())
 	require.NoError(t, err)
@@ -198,11 +200,12 @@ func TestResumeRetriesFailedRepair(t *testing.T) {
 	up, down := &diffTestSource{tables: tables}, &diffTestSource{tables: tables}
 	fixDir := t.TempDir()
 	path := filepath.Join(t.TempDir(), "checkpoint.json")
+	task := &config.TaskConfig{OutputDir: t.TempDir(), FixDir: fixDir}
 	newDiff := func() *Diff {
 		df := &Diff{
 			upstream: up, downstream: down, workSource: down, exportFixSQL: true,
 			FixSQLDir: fixDir,
-			sqlCh:     make(chan *ChunkDML, 3), cp: new(checkpoints.Checkpoint), report: report.NewReport(nil),
+			sqlCh:     make(chan *ChunkDML, 3), cp: new(checkpoints.Checkpoint), report: report.NewReport(task),
 		}
 		df.report.Init(tables, nil, nil)
 		df.cp.Init()
@@ -230,8 +233,10 @@ func TestResumeRetriesFailedRepair(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, files)
 
+	// Checkpoint advances past the errored chunk without leaving a heap gap.
 	node := df.cp.GetChunkSnapshot()
 	require.NotNil(t, node)
+	require.Equal(t, 2, node.GetID().ChunkIndex)
 	snapshot, err := df.report.GetSnapshot(node.GetID(), "test", "t")
 	require.NoError(t, err)
 	_, err = df.cp.SaveChunk(ctx, path, node, snapshot)
@@ -241,14 +246,12 @@ func TestResumeRetriesFailedRepair(t *testing.T) {
 	node, snapshot, err = resumed.cp.LoadChunk(path)
 	require.NoError(t, err)
 	require.NotNil(t, node)
-	resumed.cp.InitCurrentSavedID(node)
 	resumed.report.LoadReport(snapshot)
-	resumed.startRange = splitter.FromNode(node)
-	last := resumed.startRange.ChunkRange.Index.ChunkIndex
-	require.Zero(t, last)
-	require.False(t, consume(resumed, last+1))
+	require.Equal(t, report.Error, resumed.report.Result)
 	require.ErrorContains(t, resumed.report.TableResults["test"]["t"].MeetError, "invalid numeric value")
-	require.NotEqual(t, report.Pass, resumed.report.Result)
+	var buf bytes.Buffer
+	require.NoError(t, resumed.report.Print(&buf))
+	require.Contains(t, buf.String(), "invalid numeric value")
 }
 
 func TestWriteSQLsEscapesPathSeparators(t *testing.T) {
