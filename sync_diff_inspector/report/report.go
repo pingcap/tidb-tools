@@ -56,16 +56,20 @@ type ReportConfig struct {
 
 // TableResult saves the check result for every table.
 type TableResult struct {
-	Schema      string                  `json:"schema"`
-	Table       string                  `json:"table"`
-	StructEqual bool                    `json:"struct-equal"`
-	DataSkip    bool                    `json:"data-skip"`
-	DataEqual   bool                    `json:"data-equal"`
-	MeetError   error                   `json:"-"`
-	ChunkMap    map[string]*ChunkResult `json:"chunk-result"` // `ChunkMap` stores the `ChunkResult` of each chunk of the table
-	UpCount     int64                   `json:"up-count"`     // `UpCount` is the number of rows in the table from upstream
-	DownCount   int64                   `json:"down-count"`   // `DownCount` is the number of rows in the table from downstream
-	TableLack   int                     `json:"table-lack"`
+	Schema       string                  `json:"schema"`
+	Table        string                  `json:"table"`
+	StructEqual  bool                    `json:"struct-equal"`
+	DataSkip     bool                    `json:"data-skip"`
+	DataEqual    bool                    `json:"data-equal"`
+	MeetError    error                   `json:"-"`
+	MeetErrorMsg string                  `json:"meet-error,omitempty"`
+	ChunkMap     map[string]*ChunkResult `json:"chunk-result"` // `ChunkMap` stores the `ChunkResult` of each chunk of the table
+	UpCount      int64                   `json:"up-count"`     // `UpCount` is the number of rows in the table from upstream
+	DownCount    int64                   `json:"down-count"`   // `DownCount` is the number of rows in the table from downstream
+	TableLack    int                     `json:"table-lack"`
+
+	persistedErr error
+	chunkErrors  map[string]error
 }
 
 // ChunkResult save the necessarily information to provide summary information
@@ -77,11 +81,11 @@ type ChunkResult struct {
 // Report saves the check results.
 type Report struct {
 	sync.RWMutex
-	Result       string                             `json:"-"`             // Result is pass or fail
-	PassNum      int32                              `json:"-"`             // The pass number of tables
-	FailedNum    int32                              `json:"-"`             // The failed number of tables
-	SkippedNum   int32                              `json:"-"`             // The skipped number of tables
-	TableResults map[string]map[string]*TableResult `json:"table-results"` // TableResult saved the map of  `schema` => `table` => `tableResult`
+	Result       string                             `json:"result,omitempty"` // Result is pass, fail, or error
+	PassNum      int32                              `json:"-"`                // The pass number of tables
+	FailedNum    int32                              `json:"-"`                // The failed number of tables
+	SkippedNum   int32                              `json:"-"`                // The skipped number of tables
+	TableResults map[string]map[string]*TableResult `json:"table-results"`    // TableResult saved the map of  `schema` => `table` => `tableResult`
 	StartTime    time.Time                          `json:"start-time"`
 	Duration     time.Duration                      `json:"time-duration"`
 	TotalSize    int64                              `json:"-"` // Total size of the checked tables
@@ -96,11 +100,23 @@ func (r *Report) LoadReport(reportInfo *Report) {
 	r.StartTime = time.Now()
 	r.Duration = reportInfo.Duration
 	r.TotalSize = reportInfo.TotalSize
+	if reportInfo.Result == Error {
+		r.Result = Error
+	} else if reportInfo.Result == Fail && r.Result != Error {
+		r.Result = Fail
+	}
 	for schema, tableMap := range reportInfo.TableResults {
 		if _, ok := r.TableResults[schema]; !ok {
 			r.TableResults[schema] = make(map[string]*TableResult)
 		}
 		for table, result := range tableMap {
+			if result.MeetError == nil && result.MeetErrorMsg != "" {
+				result.MeetError = errors.New(result.MeetErrorMsg)
+			}
+			if result.MeetError != nil {
+				result.persistedErr = result.MeetError
+				r.Result = Error
+			}
 			r.TableResults[schema][table] = result
 		}
 	}
@@ -352,18 +368,56 @@ func (r *Report) SetTableDataCheckResult(schema, table string, equal bool, rowsA
 
 // SetTableMeetError sets meet error when check the table.
 func (r *Report) SetTableMeetError(schema, table string, err error) {
+	r.SetTableChunkError(schema, table, nil, err)
+}
+
+// SetTableChunkError records an error for a table, scoped to chunk id when non-nil
+// so checkpoint snapshots include only errors at or before the saved chunk.
+func (r *Report) SetTableChunkError(schema, table string, id *chunk.ChunkID, err error) {
 	r.Lock()
 	defer r.Unlock()
 	if _, ok := r.TableResults[schema]; !ok {
 		r.TableResults[schema] = make(map[string]*TableResult)
-		r.TableResults[schema][table] = &TableResult{
-			MeetError: err,
-		}
-		return
 	}
-
-	r.TableResults[schema][table].MeetError = err
+	tr, ok := r.TableResults[schema][table]
+	if !ok {
+		tr = &TableResult{
+			Schema: schema,
+			Table:  table,
+		}
+		r.TableResults[schema][table] = tr
+	}
+	tr.MeetError = err
+	if id != nil {
+		if tr.chunkErrors == nil {
+			tr.chunkErrors = make(map[string]error)
+		}
+		tr.chunkErrors[id.ToString()] = err
+	} else {
+		tr.persistedErr = err
+	}
 	r.Result = Error
+}
+
+func snapshotTableError(result *TableResult, chunkID *chunk.ChunkID) (error, error) {
+	if result.persistedErr != nil {
+		return result.persistedErr, nil
+	}
+	var (
+		minID   *chunk.ChunkID
+		snapErr error
+	)
+	for id, chunkErr := range result.chunkErrors {
+		sid := new(chunk.ChunkID)
+		if err := sid.FromString(id); err != nil {
+			return nil, errors.Trace(err)
+		}
+		if sid.Compare(chunkID) <= 0 && (minID == nil || sid.Compare(minID) < 0) {
+			minID = sid
+			snapErr = chunkErr
+		}
+	}
+	return snapErr, nil
 }
 
 // GetSnapshot get the snapshot of the current state of the report, then we can restart the
@@ -373,19 +427,21 @@ func (r *Report) GetSnapshot(chunkID *chunk.ChunkID, schema, table string) (*Rep
 	defer r.RUnlock()
 	targetID := utils.UniqueID(schema, table)
 	reserveMap := make(map[string]map[string]*TableResult)
+	snapshotResult := Pass
 	for schema, tableMap := range r.TableResults {
 		reserveMap[schema] = make(map[string]*TableResult)
 		for table, result := range tableMap {
+			snapErr, err := snapshotTableError(result, chunkID)
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
+			var meetErrorMsg string
+			if snapErr != nil {
+				meetErrorMsg = snapErr.Error()
+			}
 			reportID := utils.UniqueID(schema, table)
 			if reportID >= targetID {
 				chunkRes := make(map[string]*ChunkResult)
-				reserveMap[schema][table] = &TableResult{
-					Schema:      result.Schema,
-					Table:       result.Table,
-					StructEqual: result.StructEqual,
-					DataEqual:   result.DataEqual,
-					MeetError:   result.MeetError,
-				}
 				for id, chunkResult := range result.ChunkMap {
 					sid := new(chunk.ChunkID)
 					err := sid.FromString(id)
@@ -396,19 +452,44 @@ func (r *Report) GetSnapshot(chunkID *chunk.ChunkID, schema, table string) (*Rep
 						chunkRes[id] = chunkResult
 					}
 				}
-				reserveMap[schema][table].ChunkMap = chunkRes
+				dataEqual := result.DataEqual || (len(result.ChunkMap) > 0 && len(chunkRes) == 0)
+				reserveMap[schema][table] = &TableResult{
+					Schema:       result.Schema,
+					Table:        result.Table,
+					StructEqual:  result.StructEqual,
+					DataEqual:    dataEqual,
+					MeetError:    snapErr,
+					MeetErrorMsg: meetErrorMsg,
+					ChunkMap:     chunkRes,
+					TableLack:    result.TableLack,
+				}
+				if snapErr != nil {
+					snapshotResult = Error
+				} else if (!result.StructEqual || !dataEqual) && common.AllTableExist(result.TableLack) && snapshotResult != Error {
+					snapshotResult = Fail
+				}
+			} else if snapErr != nil {
+				reserveMap[schema][table] = &TableResult{
+					Schema:       result.Schema,
+					Table:        result.Table,
+					StructEqual:  result.StructEqual,
+					DataEqual:    result.DataEqual,
+					MeetError:    snapErr,
+					MeetErrorMsg: meetErrorMsg,
+					TableLack:    result.TableLack,
+				}
+				snapshotResult = Error
 			}
 		}
 	}
 
-	result := r.Result
 	totalSize := r.TotalSize
 	duration := time.Since(r.StartTime)
 	task := r.task
 	return &Report{
 		PassNum:      0,
 		FailedNum:    0,
-		Result:       result,
+		Result:       snapshotResult,
 		TableResults: reserveMap,
 		StartTime:    r.StartTime,
 		Duration:     duration,

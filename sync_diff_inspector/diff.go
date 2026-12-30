@@ -459,7 +459,7 @@ func (df *Diff) consume(ctx context.Context, rangeInfo *splitter.RangeInfo) bool
 	if err != nil {
 		// If an error occurs during the checksum phase, skip the data compare phase.
 		state = checkpoints.FailedState
-		df.report.SetTableMeetError(schema, table, err)
+		df.report.SetTableChunkError(schema, table, id, err)
 	} else if !isEqual {
 		state = checkpoints.FailedState
 		// if the chunk's checksum differ, try to do binary check
@@ -469,7 +469,7 @@ func (df *Diff) consume(ctx context.Context, rangeInfo *splitter.RangeInfo) bool
 			info, err = df.BinGenerate(ctx, df.workSource, rangeInfo, upCount)
 			if err != nil {
 				log.Error("fail to do binary search.", zap.Error(err))
-				df.report.SetTableMeetError(schema, table, err)
+				df.report.SetTableChunkError(schema, table, id, err)
 				// reuse rangeInfo to compare data
 				info = rangeInfo
 			} else {
@@ -478,7 +478,7 @@ func (df *Diff) consume(ctx context.Context, rangeInfo *splitter.RangeInfo) bool
 		}
 		isDataEqual, err := df.compareRows(ctx, info, dml)
 		if err != nil {
-			df.report.SetTableMeetError(schema, table, err)
+			df.report.SetTableChunkError(schema, table, id, err)
 		}
 		isEqual = isDataEqual
 	}
@@ -653,8 +653,30 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 	var lastUpstreamData, lastDownstreamData map[string]*dbutil.ColumnData
 	equal := true
 
-	tableInfo := df.workSource.GetTables()[rangeInfo.GetTableIndex()].Info
+	tableDiff := df.workSource.GetTables()[rangeInfo.GetTableIndex()]
+	tableInfo := tableDiff.Info
 	orderKeyCols := dbutil.SelectUniqueOrderKey(tableInfo)
+	var sqls []string
+	appendSQL := func(op source.DMLType) error {
+		if !df.exportFixSQL {
+			return nil
+		}
+		sql := df.downstream.GenerateFixSQL(op, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex())
+		if sql == "" {
+			return errors.Errorf("cannot generate repair SQL for table %s, chunk %s: invalid numeric value",
+				dbutil.TableName(tableDiff.Schema, tableDiff.Table), rangeInfo.ChunkRange.Index.ToString())
+		}
+		switch op {
+		case source.Delete:
+			log.Debug("[delete]", zap.String("sql", sql))
+		case source.Insert:
+			log.Debug("[insert]", zap.String("sql", sql))
+		case source.Replace:
+			log.Debug("[update]", zap.String("sql", sql))
+		}
+		sqls = append(sqls, sql)
+		return nil
+	}
 	for {
 		if lastUpstreamData == nil {
 			lastUpstreamData, err = upstreamRowsIterator.Next()
@@ -674,13 +696,8 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 			// don't have source data, so all the targetRows's data is redundant, should be deleted
 			for lastDownstreamData != nil {
 				rowsDelete++
-				if df.exportFixSQL {
-					sql := df.downstream.GenerateFixSQL(
-						source.Delete, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex(),
-					)
-					log.Debug("[delete]", zap.String("sql", sql))
-
-					dml.sqls = append(dml.sqls, sql)
+				if err := appendSQL(source.Delete); err != nil {
+					return false, err
 				}
 				equal = false
 				lastDownstreamData, err = downstreamRowsIterator.Next()
@@ -695,11 +712,8 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 			// target lack some data, should insert the last source datas
 			for lastUpstreamData != nil {
 				rowsAdd++
-				if df.exportFixSQL {
-					sql := df.downstream.GenerateFixSQL(source.Insert, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex())
-					log.Debug("[insert]", zap.String("sql", sql))
-
-					dml.sqls = append(dml.sqls, sql)
+				if err := appendSQL(source.Insert); err != nil {
+					return false, err
 				}
 				equal = false
 
@@ -722,45 +736,34 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 		}
 
 		equal = false
-		sql := ""
 
 		switch cmp {
 		case 1:
 			// delete
 			rowsDelete++
-			if df.exportFixSQL {
-				sql = df.downstream.GenerateFixSQL(
-					source.Delete, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex(),
-				)
-				log.Debug("[delete]", zap.String("sql", sql))
+			if err := appendSQL(source.Delete); err != nil {
+				return false, err
 			}
 			lastDownstreamData = nil
 		case -1:
 			// insert
 			rowsAdd++
-			if df.exportFixSQL {
-				sql = df.downstream.GenerateFixSQL(
-					source.Insert, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex(),
-				)
-				log.Debug("[insert]", zap.String("sql", sql))
+			if err := appendSQL(source.Insert); err != nil {
+				return false, err
 			}
 			lastUpstreamData = nil
 		case 0:
 			// update
 			rowsAdd++
 			rowsDelete++
-			if df.exportFixSQL {
-				sql = df.downstream.GenerateFixSQL(
-					source.Replace, lastUpstreamData, lastDownstreamData, rangeInfo.GetTableIndex(),
-				)
-				log.Debug("[update]", zap.String("sql", sql))
+			if err := appendSQL(source.Replace); err != nil {
+				return false, err
 			}
 			lastUpstreamData = nil
 			lastDownstreamData = nil
 		}
-
-		dml.sqls = append(dml.sqls, sql)
 	}
+	dml.sqls = sqls
 	dml.rowAdd = rowsAdd
 	dml.rowDelete = rowsDelete
 
@@ -769,7 +772,7 @@ func (df *Diff) compareRows(ctx context.Context, rangeInfo *splitter.RangeInfo, 
 		zap.Int("rowsAdd", rowsAdd),
 		zap.Int("rowsDelete", rowsDelete),
 		zap.Any("chunk id", rangeInfo.ChunkRange.Index),
-		zap.String("table", df.workSource.GetTables()[rangeInfo.GetTableIndex()].Table))
+		zap.String("table", tableDiff.Table))
 	return equal, nil
 }
 

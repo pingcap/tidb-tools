@@ -110,3 +110,19 @@ func TestNoSecretLeak(t *testing.T) {
 	json.Unmarshal(sourceJSON, &s)
 	require.Equal(t, string(s.Password), "meow~~~")
 }
+
+func TestConfigStringOmitsInlineTLS(t *testing.T) {
+	ds := &DataSource{Security: &Security{CABytes: "inline-ca", CertBytes: "inline-cert", KeyBytes: "inline-key"}}
+	cfg := NewConfig()
+	cfg.DataSources = map[string]*DataSource{"source": ds}
+	cfg.Task.SourceInstances = []*DataSource{ds}
+	cfg.Task.TargetInstance = ds
+	before, err := cfg.Task.ComputeConfigHash()
+	require.NoError(t, err)
+	output := cfg.String()
+	require.NotContains(t, output, "inline-")
+	require.Equal(t, "inline-key", ds.Security.KeyBytes)
+	after, err := cfg.Task.ComputeConfigHash()
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}

@@ -47,3 +47,31 @@ func TestFixSQLAnnotationCannotEndComment(t *testing.T) {
 		})
 	}
 }
+
+func TestRepairNumericValues(t *testing.T) {
+	for _, tc := range []struct{ typ, valid, invalid string }{
+		{"BIGINT UNSIGNED", "18446744073709551615", "1.2"},
+		{"YEAR", "2024", "2024x"},
+		{"DECIMAL(40,10)", "-123456789012345678901234567890.1234567890", "1.2.3"},
+		{"DECIMAL(2,1)", ".5", "."},
+		{"DECIMAL(2,1)", "-.5", "-."},
+		{"DOUBLE", ".5e2", ".e2"},
+		{"DOUBLE", "-1.25e+10", "NaN"},
+		{"FLOAT", "0.5", "1e"},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			table, err := dbutil.GetTableInfoBySQL("CREATE TABLE t (n "+tc.typ+")", parser.New())
+			require.NoError(t, err)
+			row := map[string]*dbutil.ColumnData{"n": {Data: []byte(tc.valid)}}
+			other := map[string]*dbutil.ColumnData{"n": {Data: []byte("0")}}
+			require.Contains(t, GenerateReplaceDML(row, table, "test"), "VALUES ("+tc.valid+")")
+			require.Contains(t, GenerateReplaceDMLWithAnnotation(row, other, table, "test"), "VALUES ("+tc.valid+")")
+			require.Contains(t, GenerateDeleteDML(row, table, "test"), " = "+tc.valid+" LIMIT")
+			row["n"].Data = []byte(tc.invalid)
+			require.Empty(t, GenerateReplaceDML(row, table, "test"))
+			require.Empty(t, GenerateReplaceDMLWithAnnotation(row, other, table, "test"))
+			require.Empty(t, GenerateDeleteDML(row, table, "test"))
+			require.Empty(t, GenerateReplaceDMLWithAnnotation(other, row, table, "test"))
+		})
+	}
+}

@@ -18,10 +18,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -485,8 +487,29 @@ func (c *Config) Parse(arguments []string) error {
 	return nil
 }
 
+func (d *DataSource) forLog() *DataSource {
+	if d == nil || d.Security == nil {
+		return d
+	}
+	ds, sec := *d, *d.Security
+	sec.CABytes, sec.CertBytes, sec.KeyBytes = "", "", ""
+	ds.Security = &sec
+	return &ds
+}
+
 func (c *Config) String() string {
-	cfg, err := json.Marshal(c)
+	// Keep the original TLS material for connections and checkpoint hashing.
+	view := *c
+	view.DataSources = maps.Clone(c.DataSources)
+	for name, ds := range view.DataSources {
+		view.DataSources[name] = ds.forLog()
+	}
+	view.Task.SourceInstances = slices.Clone(c.Task.SourceInstances)
+	for i, ds := range view.Task.SourceInstances {
+		view.Task.SourceInstances[i] = ds.forLog()
+	}
+	view.Task.TargetInstance = c.Task.TargetInstance.forLog()
+	cfg, err := json.Marshal(&view)
 	if err != nil {
 		return err.Error()
 	}

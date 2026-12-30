@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -177,7 +178,39 @@ func escapeString(bs []byte) string {
 	return s
 }
 
-// GenerateReplaceDML returns the insert SQL for the specific row values.
+var (
+	integerLiteral = regexp.MustCompile(`^[+-]?[0-9]+$`)
+	decimalLiteral = regexp.MustCompile(`^[+-]?([0-9]+([.][0-9]+)?|[.][0-9]+)$`)
+	floatLiteral   = regexp.MustCompile(`^[+-]?([0-9]+([.][0-9]+)?|[.][0-9]+)([eE][+-]?[0-9]+)?$`)
+)
+
+// repairValue returns an empty string for invalid numeric text. Validate the
+// syntax without rounding large integers or high-precision decimals.
+func repairValue(col *model.ColumnInfo, data *dbutil.ColumnData) string {
+	if data.IsNull {
+		return "NULL"
+	}
+	tp := col.FieldType.GetType()
+	if NeedQuotes(tp) {
+		if dbutil.IsBlobType(tp) || IsBinaryColumn(col) {
+			return fmt.Sprintf("x'%x'", data.Data)
+		}
+		return fmt.Sprintf("'%s'", escapeString(data.Data))
+	}
+	pattern := integerLiteral
+	switch tp {
+	case mysql.TypeNewDecimal:
+		pattern = decimalLiteral
+	case mysql.TypeFloat, mysql.TypeDouble:
+		pattern = floatLiteral
+	}
+	if !pattern.Match(data.Data) {
+		return ""
+	}
+	return string(data.Data)
+}
+
+// GenerateReplaceDML returns a REPLACE statement or an empty string for invalid numeric data.
 func GenerateReplaceDML(data map[string]*dbutil.ColumnData, table *model.TableInfo, schema string) string {
 	colNames := make([]string, 0, len(table.Columns))
 	values := make([]string, 0, len(table.Columns))
@@ -187,27 +220,17 @@ func GenerateReplaceDML(data map[string]*dbutil.ColumnData, table *model.TableIn
 		}
 
 		colNames = append(colNames, dbutil.ColumnName(col.Name.O))
-		if data[col.Name.O].IsNull {
-			values = append(values, "NULL")
-			continue
+		value := repairValue(col, data[col.Name.O])
+		if value == "" {
+			return ""
 		}
-
-		if NeedQuotes(col.FieldType.GetType()) {
-			if dbutil.IsBlobType(col.FieldType.GetType()) || IsBinaryColumn(col) {
-				values = append(values, fmt.Sprintf("x'%x'", data[col.Name.O].Data))
-			} else {
-				values = append(values, fmt.Sprintf("'%s'", escapeString(data[col.Name.O].Data)))
-			}
-		} else {
-			values = append(values, string(data[col.Name.O].Data))
-		}
+		values = append(values, value)
 	}
 
 	return fmt.Sprintf("REPLACE INTO %s(%s) VALUES (%s);", dbutil.TableName(schema, table.Name.O), strings.Join(colNames, ","), strings.Join(values, ","))
 }
 
-// GerateReplaceDMLWithAnnotation returns the replace SQL for the specific 2 rows.
-// And add Annotations to show the different columns.
+// GenerateReplaceDMLWithAnnotation returns an annotated REPLACE statement or an empty string for invalid numeric data.
 func GenerateReplaceDMLWithAnnotation(source, target map[string]*dbutil.ColumnData, table *model.TableInfo, schema string) string {
 	sqlColNames := make([]string, 0, len(table.Columns))
 	sqlValues := make([]string, 0, len(table.Columns))
@@ -221,23 +244,10 @@ func GenerateReplaceDMLWithAnnotation(source, target map[string]*dbutil.ColumnDa
 			continue
 		}
 
-		var data1, data2 *dbutil.ColumnData
-		var value1 string
-		data1 = source[col.Name.O]
-		data2 = target[col.Name.O]
-
-		if data1.IsNull {
-			value1 = "NULL"
-		} else {
-			if NeedQuotes(col.FieldType.GetType()) {
-				if dbutil.IsBlobType(col.FieldType.GetType()) || IsBinaryColumn(col) {
-					value1 = fmt.Sprintf("x'%x'", data1.Data)
-				} else {
-					value1 = fmt.Sprintf("'%s'", escapeString(data1.Data))
-				}
-			} else {
-				value1 = string(data1.Data)
-			}
+		data1, data2 := source[col.Name.O], target[col.Name.O]
+		value1 := repairValue(col, data1)
+		if value1 == "" {
+			return ""
 		}
 		colName := dbutil.ColumnName(col.Name.O)
 		sqlColNames = append(sqlColNames, colName)
@@ -251,20 +261,11 @@ func GenerateReplaceDMLWithAnnotation(source, target map[string]*dbutil.ColumnDa
 		colNames = append(colNames, colName)
 		values1 = append(values1, value1)
 
-		if data2.IsNull {
-			values2 = append(values2, "NULL")
-		} else {
-			if NeedQuotes(col.FieldType.GetType()) {
-				if dbutil.IsBlobType(col.FieldType.GetType()) || IsBinaryColumn(col) {
-					values2 = append(values2, fmt.Sprintf("x'%x'", data1.Data))
-				} else {
-					values2 = append(values2, fmt.Sprintf("'%s'", escapeString(data2.Data)))
-				}
-			} else {
-				values2 = append(values2, string(data2.Data))
-			}
+		value2 := repairValue(col, data2)
+		if value2 == "" {
+			return ""
 		}
-
+		values2 = append(values2, value2)
 	}
 
 	diffTable.SetRowLine(true)
@@ -285,7 +286,7 @@ func GenerateReplaceDMLWithAnnotation(source, target map[string]*dbutil.ColumnDa
 	return fmt.Sprintf("/*\n%s*/\nREPLACE INTO %s(%s) VALUES (%s);", annotation, dbutil.TableName(schema, table.Name.O), strings.Join(sqlColNames, ","), strings.Join(sqlValues, ","))
 }
 
-// GerateReplaceDMLWithAnnotation returns the delete SQL for the specific row.
+// GenerateDeleteDML returns a DELETE statement or an empty string for invalid numeric data.
 func GenerateDeleteDML(data map[string]*dbutil.ColumnData, table *model.TableInfo, schema string) string {
 	kvs := make([]string, 0, len(table.Columns))
 	for _, col := range table.Columns {
@@ -298,18 +299,13 @@ func GenerateDeleteDML(data map[string]*dbutil.ColumnData, table *model.TableInf
 			continue
 		}
 
-		if NeedQuotes(col.FieldType.GetType()) {
-			if dbutil.IsBlobType(col.FieldType.GetType()) || IsBinaryColumn(col) {
-				kvs = append(kvs, fmt.Sprintf("%s = x'%x'", dbutil.ColumnName(col.Name.O), data[col.Name.O].Data))
-			} else {
-				kvs = append(kvs, fmt.Sprintf("%s = '%s'", dbutil.ColumnName(col.Name.O), escapeString(data[col.Name.O].Data)))
-			}
-		} else {
-			kvs = append(kvs, fmt.Sprintf("%s = %s", dbutil.ColumnName(col.Name.O), string(data[col.Name.O].Data)))
+		value := repairValue(col, data[col.Name.O])
+		if value == "" {
+			return ""
 		}
+		kvs = append(kvs, fmt.Sprintf("%s = %s", dbutil.ColumnName(col.Name.O), value))
 	}
 	return fmt.Sprintf("DELETE FROM %s WHERE %s LIMIT 1;", dbutil.TableName(schema, table.Name.O), strings.Join(kvs, " AND "))
-
 }
 
 // isCompatible checks whether 2 column types are compatible.
