@@ -200,116 +200,116 @@ func TestResumePreservesFailedRepair(t *testing.T) {
 	tables := []*common.TableDiff{{Schema: "test", Table: "t", Info: info}}
 	up, down := &diffTestSource{tables: tables}, &diffTestSource{tables: tables}
 	fixDir := t.TempDir()
-	path := filepath.Join(t.TempDir(), "checkpoint.json")
 	task := &config.TaskConfig{OutputDir: t.TempDir(), FixDir: fixDir}
 	newDiff := func() *Diff {
 		df := &Diff{
-			upstream: up, downstream: down, workSource: down, exportFixSQL: true,
-			FixSQLDir: fixDir,
-			sqlCh:     make(chan *ChunkDML, 3), cp: new(checkpoints.Checkpoint), report: report.NewReport(task),
+			upstream:     up,
+			downstream:   down,
+			workSource:   down,
+			exportFixSQL: true,
+			FixSQLDir:    fixDir,
+			sqlCh:        make(chan *ChunkDML, 3),
+			cp:           new(checkpoints.Checkpoint),
+			report:       report.NewReport(task),
 		}
 		df.report.Init(tables, nil, nil)
 		df.cp.Init()
 		return df
 	}
-	consume := func(df *Diff, i int) bool {
-		up.ids = []string{"1"}
-		down.ids = []string{"1"}
-		if i == 1 {
-			up.ids = []string{"1", "invalid"}
-			down.ids = nil
-		}
+	consumeChunk := func(df *Diff, i int, upIDs, downIDs []string) bool {
+		up.ids, down.ids = upIDs, downIDs
 		id := &chunk.ChunkID{ChunkIndex: i, ChunkCnt: 3}
 		return df.consume(ctx, &splitter.RangeInfo{ChunkRange: &chunk.Range{Index: id, Type: chunk.Random}})
 	}
-
-	df := newDiff()
-	require.True(t, consume(df, 0))
-	require.False(t, consume(df, 1))
-	require.True(t, consume(df, 2))
-	close(df.sqlCh)
-	df.sqlWg.Add(1)
-	df.writeSQLs(ctx)
-	files, err := filepath.Glob(filepath.Join(fixDir, "*.sql"))
-	require.NoError(t, err)
-	require.Empty(t, files)
-
-	// Checkpoint advances past the errored chunk without leaving a heap gap.
-	node := df.cp.GetChunkSnapshot()
-	require.NotNil(t, node)
-	require.Equal(t, 2, node.GetID().ChunkIndex)
-	snapshot, err := df.report.GetSnapshot(node.GetID(), "test", "t")
-	require.NoError(t, err)
-	_, err = df.cp.SaveChunk(ctx, path, node, snapshot)
-	require.NoError(t, err)
-
-	resumed := newDiff()
-	node, snapshot, err = resumed.cp.LoadChunk(path)
-	require.NoError(t, err)
-	require.NotNil(t, node)
-	resumed.report.LoadReport(snapshot)
-	require.Equal(t, report.Error, resumed.report.Result)
-	require.ErrorContains(t, resumed.report.TableResults["test"]["t"].MeetError, "invalid numeric value")
-	var buf bytes.Buffer
-	require.NoError(t, resumed.report.Print(&buf))
-	require.Contains(t, buf.String(), "invalid numeric value")
-
-	// A parallel chunk error ahead of the contiguous checkpoint must not leak into the snapshot.
-	df2 := newDiff()
-	require.True(t, consume(df2, 0))
-	up.ids, down.ids = []string{"1", "invalid"}, nil
-	require.False(t, df2.consume(ctx, &splitter.RangeInfo{
-		ChunkRange: &chunk.Range{Index: &chunk.ChunkID{ChunkIndex: 2, ChunkCnt: 3}, Type: chunk.Random},
-	}))
-	close(df2.sqlCh)
-	df2.sqlWg.Add(1)
-	df2.writeSQLs(ctx)
-	node = df2.cp.GetChunkSnapshot()
-	require.NotNil(t, node)
-	require.Equal(t, 0, node.GetID().ChunkIndex)
-	snapshot, err = df2.report.GetSnapshot(node.GetID(), "test", "t")
-	require.NoError(t, err)
-	path2 := filepath.Join(t.TempDir(), "checkpoint2.json")
-	_, err = df2.cp.SaveChunk(ctx, path2, node, snapshot)
-	require.NoError(t, err)
-	resumed2 := newDiff()
-	_, snapshot, err = resumed2.cp.LoadChunk(path2)
-	require.NoError(t, err)
-	resumed2.report.LoadReport(snapshot)
-	require.Equal(t, report.Pass, resumed2.report.Result)
-	require.Nil(t, resumed2.report.TableResults["test"]["t"].MeetError)
-	require.True(t, resumed2.report.TableResults["test"]["t"].DataEqual)
-
-	// An error on an earlier completed table (alphabetically before targetID) must retain its cause.
-	multiTables := []*common.TableDiff{
-		{Schema: "atest", Table: "t1", Info: info},
-		{Schema: "test", Table: "t2", Info: info},
+	saveAndReload := func(t *testing.T, cp *checkpoints.Checkpoint, node *checkpoints.Node, snap *report.Report) *report.Report {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "checkpoint.json")
+		_, err := cp.SaveChunk(ctx, path, node, snap)
+		require.NoError(t, err)
+		loadedNode, loadedSnap, err := cp.LoadChunk(path)
+		require.NoError(t, err)
+		require.NotNil(t, loadedNode)
+		return loadedSnap
 	}
-	multiReport := report.NewReport(task)
-	multiReport.Init(multiTables, nil, nil)
-	multiReport.SetTableChunkError("atest", "t1", &chunk.ChunkID{TableIndex: 0, ChunkIndex: 0, ChunkCnt: 1},
-		errors.New("cannot generate repair SQL for table `atest`.`t1`: invalid numeric value"))
-	nodeB := &checkpoints.Node{
-		State:      checkpoints.SuccessState,
-		ChunkRange: &chunk.Range{Index: &chunk.ChunkID{TableIndex: 1, ChunkIndex: 0, ChunkCnt: 1}, Type: chunk.Random},
-	}
-	snapshot, err = multiReport.GetSnapshot(nodeB.GetID(), "test", "t2")
-	require.NoError(t, err)
-	path3 := filepath.Join(t.TempDir(), "checkpoint3.json")
-	cp3 := new(checkpoints.Checkpoint)
-	cp3.Init()
-	_, err = cp3.SaveChunk(ctx, path3, nodeB, snapshot)
-	require.NoError(t, err)
-	_, snapshot, err = cp3.LoadChunk(path3)
-	require.NoError(t, err)
-	resumedMulti := report.NewReport(task)
-	resumedMulti.Init(multiTables, nil, nil)
-	resumedMulti.LoadReport(snapshot)
-	require.Equal(t, report.Error, resumedMulti.Result)
-	buf.Reset()
-	require.NoError(t, resumedMulti.Print(&buf))
-	require.Contains(t, buf.String(), "`atest`.`t1`")
-	require.Contains(t, buf.String(), "invalid numeric value")
+
+	t.Run("same table error persisted", func(t *testing.T) {
+		df := newDiff()
+		require.True(t, consumeChunk(df, 0, []string{"1"}, []string{"1"}))
+		require.False(t, consumeChunk(df, 1, []string{"1", "invalid"}, nil))
+		require.True(t, consumeChunk(df, 2, []string{"1"}, []string{"1"}))
+		close(df.sqlCh)
+		df.sqlWg.Add(1)
+		df.writeSQLs(ctx)
+		files, err := filepath.Glob(filepath.Join(fixDir, "*.sql"))
+		require.NoError(t, err)
+		require.Empty(t, files)
+
+		node := df.cp.GetChunkSnapshot()
+		require.NotNil(t, node)
+		require.Equal(t, 2, node.GetID().ChunkIndex)
+		snap, err := df.report.GetSnapshot(node.GetID(), "test", "t")
+		require.NoError(t, err)
+
+		resumed := newDiff()
+		resumed.report.LoadReport(saveAndReload(t, df.cp, node, snap))
+		require.Equal(t, report.Error, resumed.report.Result)
+		require.ErrorContains(t, resumed.report.TableResults["test"]["t"].MeetError, "invalid numeric value")
+		var buf bytes.Buffer
+		require.NoError(t, resumed.report.Print(&buf))
+		require.Contains(t, buf.String(), "invalid numeric value")
+	})
+
+	t.Run("parallel chunk error ahead of checkpoint", func(t *testing.T) {
+		df := newDiff()
+		require.True(t, consumeChunk(df, 0, []string{"1"}, []string{"1"}))
+		require.False(t, consumeChunk(df, 2, []string{"1", "invalid"}, nil))
+		close(df.sqlCh)
+		df.sqlWg.Add(1)
+		df.writeSQLs(ctx)
+
+		node := df.cp.GetChunkSnapshot()
+		require.NotNil(t, node)
+		require.Equal(t, 0, node.GetID().ChunkIndex)
+		snap, err := df.report.GetSnapshot(node.GetID(), "test", "t")
+		require.NoError(t, err)
+
+		resumed := newDiff()
+		resumed.report.LoadReport(saveAndReload(t, df.cp, node, snap))
+		require.Equal(t, report.Pass, resumed.report.Result)
+		require.Nil(t, resumed.report.TableResults["test"]["t"].MeetError)
+		require.True(t, resumed.report.TableResults["test"]["t"].DataEqual)
+	})
+
+	t.Run("earlier completed table error", func(t *testing.T) {
+		multiTables := []*common.TableDiff{
+			{Schema: "atest", Table: "t1", Info: info},
+			{Schema: "test", Table: "t2", Info: info},
+		}
+		multiReport := report.NewReport(task)
+		multiReport.Init(multiTables, nil, nil)
+		multiReport.SetTableChunkError(
+			"atest", "t1",
+			&chunk.ChunkID{TableIndex: 0, ChunkIndex: 0, ChunkCnt: 1},
+			errors.New("cannot generate repair SQL for table `atest`.`t1`: invalid numeric value"),
+		)
+		nodeB := &checkpoints.Node{
+			State:      checkpoints.SuccessState,
+			ChunkRange: &chunk.Range{Index: &chunk.ChunkID{TableIndex: 1, ChunkIndex: 0, ChunkCnt: 1}, Type: chunk.Random},
+		}
+		snap, err := multiReport.GetSnapshot(nodeB.GetID(), "test", "t2")
+		require.NoError(t, err)
+
+		cp := new(checkpoints.Checkpoint)
+		cp.Init()
+		resumed := report.NewReport(task)
+		resumed.Init(multiTables, nil, nil)
+		resumed.LoadReport(saveAndReload(t, cp, nodeB, snap))
+		require.Equal(t, report.Error, resumed.Result)
+		var buf bytes.Buffer
+		require.NoError(t, resumed.Print(&buf))
+		require.Contains(t, buf.String(), "`atest`.`t1`")
+		require.Contains(t, buf.String(), "invalid numeric value")
+	})
 }
 
 func TestWriteSQLsEscapesPathSeparators(t *testing.T) {
