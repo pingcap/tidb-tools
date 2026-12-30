@@ -16,7 +16,6 @@ package report
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -57,47 +56,17 @@ type ReportConfig struct {
 
 // TableResult saves the check result for every table.
 type TableResult struct {
-	Schema      string                  `json:"schema"`
-	Table       string                  `json:"table"`
-	StructEqual bool                    `json:"struct-equal"`
-	DataSkip    bool                    `json:"data-skip"`
-	DataEqual   bool                    `json:"data-equal"`
-	MeetError   error                   `json:"-"`
-	ChunkMap    map[string]*ChunkResult `json:"chunk-result"` // `ChunkMap` stores the `ChunkResult` of each chunk of the table
-	UpCount     int64                   `json:"up-count"`     // `UpCount` is the number of rows in the table from upstream
-	DownCount   int64                   `json:"down-count"`   // `DownCount` is the number of rows in the table from downstream
-	TableLack   int                     `json:"table-lack"`
-}
-
-func (t TableResult) MarshalJSON() ([]byte, error) {
-	type tableResultAlias TableResult
-	var meetError string
-	if t.MeetError != nil {
-		meetError = t.MeetError.Error()
-	}
-	return json.Marshal(struct {
-		tableResultAlias
-		MeetError string `json:"meet-error,omitempty"`
-	}{
-		tableResultAlias: tableResultAlias(t),
-		MeetError:        meetError,
-	})
-}
-
-func (t *TableResult) UnmarshalJSON(data []byte) error {
-	type tableResultAlias TableResult
-	var aux struct {
-		tableResultAlias
-		MeetError string `json:"meet-error,omitempty"`
-	}
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	*t = TableResult(aux.tableResultAlias)
-	if aux.MeetError != "" {
-		t.MeetError = errors.New(aux.MeetError)
-	}
-	return nil
+	Schema       string                  `json:"schema"`
+	Table        string                  `json:"table"`
+	StructEqual  bool                    `json:"struct-equal"`
+	DataSkip     bool                    `json:"data-skip"`
+	DataEqual    bool                    `json:"data-equal"`
+	MeetError    error                   `json:"-"`
+	MeetErrorMsg string                  `json:"meet-error,omitempty"`
+	ChunkMap     map[string]*ChunkResult `json:"chunk-result"` // `ChunkMap` stores the `ChunkResult` of each chunk of the table
+	UpCount      int64                   `json:"up-count"`     // `UpCount` is the number of rows in the table from upstream
+	DownCount    int64                   `json:"down-count"`   // `DownCount` is the number of rows in the table from downstream
+	TableLack    int                     `json:"table-lack"`
 }
 
 // ChunkResult save the necessarily information to provide summary information
@@ -138,6 +107,9 @@ func (r *Report) LoadReport(reportInfo *Report) {
 			r.TableResults[schema] = make(map[string]*TableResult)
 		}
 		for table, result := range tableMap {
+			if result.MeetError == nil && result.MeetErrorMsg != "" {
+				result.MeetError = errors.New(result.MeetErrorMsg)
+			}
 			r.TableResults[schema][table] = result
 			if result.MeetError != nil {
 				r.Result = Error
@@ -419,12 +391,17 @@ func (r *Report) GetSnapshot(chunkID *chunk.ChunkID, schema, table string) (*Rep
 			reportID := utils.UniqueID(schema, table)
 			if reportID >= targetID {
 				chunkRes := make(map[string]*ChunkResult)
+				var meetErrorMsg string
+				if result.MeetError != nil {
+					meetErrorMsg = result.MeetError.Error()
+				}
 				reserveMap[schema][table] = &TableResult{
-					Schema:      result.Schema,
-					Table:       result.Table,
-					StructEqual: result.StructEqual,
-					DataEqual:   result.DataEqual,
-					MeetError:   result.MeetError,
+					Schema:       result.Schema,
+					Table:        result.Table,
+					StructEqual:  result.StructEqual,
+					DataEqual:    result.DataEqual,
+					MeetError:    result.MeetError,
+					MeetErrorMsg: meetErrorMsg,
 				}
 				for id, chunkResult := range result.ChunkMap {
 					sid := new(chunk.ChunkID)
